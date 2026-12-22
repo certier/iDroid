@@ -276,7 +276,7 @@ if [ -x "$CXX" ]; then
   link_test carplaytouchtest tests/host/carplaytouchtest.cpp
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
-  link_test rcpc2test      -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
+  link_test rcpc2test      -DIDROID_ISA_COMPAT_NO_LSE_PATCH -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp

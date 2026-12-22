@@ -6,6 +6,7 @@
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <array>
@@ -29,7 +30,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_rcpc2, g_sha3, g_sha512, g_dit, g_sb, g_frintts;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_rcpc2, g_sha3, g_sha512, g_dit, g_sb, g_frintts, g_lse;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
@@ -384,6 +385,297 @@ bool sha3(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+
+// FEAT_LSE (Armv8.1): emulate the scalar atomic read-modify-write, CAS and CASP
+// instructions with the Armv8.0 exclusive-load/store primitives. Sequentially
+// consistent host atomics are deliberately stronger than the guest ordering bits.
+template <typename T, typename S>
+T lse_rmw(void* p, unsigned op, T v) {
+  auto* q = static_cast<T*>(p);
+  if (op == 0) return __atomic_fetch_add(q, v, __ATOMIC_SEQ_CST);
+  if (op == 1) return __atomic_fetch_and(q, static_cast<T>(~v), __ATOMIC_SEQ_CST);
+  if (op == 2) return __atomic_fetch_xor(q, v, __ATOMIC_SEQ_CST);
+  if (op == 3) return __atomic_fetch_or(q, v, __ATOMIC_SEQ_CST);
+  if (op == 8) return __atomic_exchange_n(q, v, __ATOMIC_SEQ_CST);
+  T old = __atomic_load_n(q, __ATOMIC_RELAXED), next;
+  do {
+    switch (op) {
+      case 4: next = static_cast<S>(old) > static_cast<S>(v) ? old : v; break;
+      case 5: next = static_cast<S>(old) < static_cast<S>(v) ? old : v; break;
+      case 6: next = old > v ? old : v; break;
+      default: next = old < v ? old : v; break;
+    }
+  } while (!__atomic_compare_exchange_n(q, &old, next, true,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+  return old;
+}
+
+template <typename T>
+T lse_cas(void* p, T expected, T desired) {
+  T old = expected;
+  __atomic_compare_exchange_n(static_cast<T*>(p), &old, desired, false,
+                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  return old;
+}
+
+// CASP on a 128-bit pair. Keep this in inline LL/SC assembly: it avoids a
+// libatomic dependency and is available on every ARMv8.0-A implementation.
+void lse_casp128(void* p, uint64_t& old0, uint64_t& old1,
+                 uint64_t expected0, uint64_t expected1,
+                 uint64_t desired0, uint64_t desired1) {
+  uint64_t a, b, diff0, diff1;
+  asm volatile(
+      "1: ldaxp %0, %1, [%6]\n"
+      "   eor %2, %0, %7\n"
+      "   eor %3, %1, %8\n"
+      "   orr %2, %2, %3\n"
+      "   cbnz %2, 2f\n"
+      "   stlxp %w2, %9, %10, [%6]\n"
+      "   cbnz %w2, 1b\n"
+      "2: clrex\n"
+      : "=&r"(a), "=&r"(b), "=&r"(diff0), "=&r"(diff1)
+      : "0"(0), "1"(0), "r"(p), "r"(expected0), "r"(expected1),
+        "r"(desired0), "r"(desired1)
+      : "memory", "cc");
+  old0 = a;
+  old1 = b;
+}
+
+bool lse(mcontext_t& m, uint32_t insn) {
+  const unsigned size = insn >> 30;
+  const unsigned rt = insn & 31u;
+  const unsigned rn = (insn >> 5) & 31u;
+  const unsigned rs = (insn >> 16) & 31u;
+  const uint64_t address = rn == 31 ? m.sp : m.regs[rn];
+  void* p = reinterpret_cast<void*>(address);
+  auto read = [&](unsigned r) -> uint64_t { return r == 31 ? 0 : m.regs[r]; };
+  auto write = [&](unsigned r, uint64_t v) { if (r != 31) m.regs[r] = v; };
+
+  if ((insn & 0x3f200c00u) == 0x38200000u) {  // LD<op>, SWP
+    const unsigned o3 = (insn >> 15) & 1u;
+    const unsigned opc = (insn >> 12) & 7u;
+    const unsigned op = o3 ? 8u : opc;
+    if (o3 && opc != 0) return false;
+    const uint64_t value = read(rs);
+    uint64_t old = 0;
+    switch (size) {
+      case 0: old = lse_rmw<uint8_t, int8_t>(p, op, static_cast<uint8_t>(value)); break;
+      case 1: old = lse_rmw<uint16_t, int16_t>(p, op, static_cast<uint16_t>(value)); break;
+      case 2: old = lse_rmw<uint32_t, int32_t>(p, op, static_cast<uint32_t>(value)); break;
+      case 3: old = lse_rmw<uint64_t, int64_t>(p, op, value); break;
+    }
+    write(rt, old);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0x3fa07c00u) == 0x08a07c00u) {  // CAS
+    const uint64_t expected = read(rs), desired = read(rt);
+    uint64_t old = 0;
+    switch (size) {
+      case 0: old = lse_cas<uint8_t>(p, expected, desired); break;
+      case 1: old = lse_cas<uint16_t>(p, expected, desired); break;
+      case 2: old = lse_cas<uint32_t>(p, expected, desired); break;
+      case 3: old = lse_cas<uint64_t>(p, expected, desired); break;
+    }
+    write(rs, old);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xbfa07c00u) == 0x08207c00u) {  // CASP
+    if (size > 1 || (rs & 1u) || (rt & 1u) || rs >= 30 || rt >= 30) return false;
+    const uint64_t e0 = read(rs), e1 = read(rs + 1);
+    const uint64_t d0 = read(rt), d1 = read(rt + 1);
+    uint64_t old0 = 0, old1 = 0;
+    if (size == 0) {
+      const uint64_t expected = static_cast<uint32_t>(e0) |
+                                (static_cast<uint64_t>(static_cast<uint32_t>(e1)) << 32);
+      const uint64_t desired = static_cast<uint32_t>(d0) |
+                               (static_cast<uint64_t>(static_cast<uint32_t>(d1)) << 32);
+      const uint64_t old = lse_cas<uint64_t>(p, expected, desired);
+      old0 = static_cast<uint32_t>(old);
+      old1 = static_cast<uint32_t>(old >> 32);
+    } else {
+      lse_casp128(p, old0, old1, e0, e1, d0, d1);
+    }
+    write(rs, old0);
+    write(rs + 1, old1);
+    m.pc += 4;
+    return true;
+  }
+  return false;
+}
+
+
+// Fast-path stub generation is adapted from SildurFX/LSE-Emu (GPL-3.0), Copyright (C) 2026 SildurFX.
+// Fast path: translate a trapped LSE site into an ARMv8.0 LL/SC stub. After the
+// first trap, the original instruction branches directly to native ARMv8.0 code.
+#define LSE_STP2(a,b) (0xA9BE0000u | ((b) << 10) | (31u << 5) | (a))
+#define LSE_LDP2(a,b) (0xA8C20000u | ((b) << 10) | (31u << 5) | (a))
+#define LSE_STR16(c) (0xF9000800u | (31u << 5) | (c))
+#define LSE_LDR16(c) (0xF9400800u | (31u << 5) | (c))
+#define LSE_MOVX(d,m) (0xAA0003E0u | ((m) << 16) | (d))
+#define LSE_W(x) do { w[n++] = static_cast<uint32_t>(x); } while (0)
+
+uint32_t lse_ldx(unsigned sz, unsigned acq, unsigned rt, unsigned rn) {
+  return (sz << 30) | 0x085F7C00u | (acq << 15) | (rn << 5) | rt;
+}
+uint32_t lse_stx(unsigned sz, unsigned rel, unsigned rs, unsigned rt, unsigned rn) {
+  return (sz << 30) | 0x08007C00u | (rs << 16) | (rel << 15) | (rn << 5) | rt;
+}
+uint32_t lse_alu(unsigned op, unsigned d, unsigned n, unsigned m) {
+  static const uint32_t base[4] = {0x8B000000u, 0x8A200000u, 0xCA000000u, 0xAA000000u};
+  return base[op] | (m << 16) | (n << 5) | d;
+}
+void lse_branch_back(uint32_t* w, int& n, uint64_t stub, uint64_t ret) {
+  const int64_t off = static_cast<int64_t>(ret) - static_cast<int64_t>(stub + 4ull * n);
+  w[n++] = 0x14000000u | (static_cast<uint32_t>(off >> 2) & 0x03ffffffu);
+}
+int lse_gen_casp(uint32_t* w, uint64_t stub, uint64_t ret, unsigned sz,
+                 unsigned rs, unsigned rt, unsigned rn, unsigned acq, unsigned rel) {
+  const uint32_t ldxp = sz ? 0xC87F0000u : 0x887F0000u;
+  const uint32_t stxp = sz ? 0xC8200000u : 0x88200000u;
+  const uint32_t eor = sz ? 0xCA000000u : 0x4A000000u;
+  const uint32_t orr = sz ? 0xAA000000u : 0x2A000000u;
+  unsigned t[4], k=0; int n=0;
+  for (unsigned r=9;r<=17 && k<4;r++)
+    if (r!=rs && r!=rs+1 && r!=rt && r!=rt+1 && r!=rn) t[k++]=r;
+  if(k<4) return 0;
+  const unsigned t0=t[0],t1=t[1],t2=t[2],t3=t[3];
+  LSE_W(LSE_STP2(t0,t1));
+  LSE_W(0xA9010000u | (t3<<10) | (31u<<5) | t2);
+  const int loop=n;
+  LSE_W(ldxp | (acq<<15) | (t1<<10) | (rn<<5) | t0);
+  LSE_W(eor | (rs<<16) | (t0<<5) | t2);
+  LSE_W(eor | ((rs+1)<<16) | (t1<<5) | t3);
+  LSE_W(orr | (t3<<16) | (t2<<5) | t2);
+  LSE_W(0xB5000000u | (3u<<5) | t2);
+  LSE_W(stxp | (t2<<16) | (rel<<15) | ((rt+1)<<10) | (rn<<5) | rt);
+  LSE_W(0x35000000u | (static_cast<unsigned>(loop-n)&0x7ffffu)<<5 | t2);
+  LSE_W(0xD5033F5Fu);
+  LSE_W(LSE_MOVX(rs,t0));
+  LSE_W(LSE_MOVX(rs+1,t1));
+  LSE_W(0xA9410000u | (t3<<10) | (31u<<5) | t2);
+  LSE_W(LSE_LDP2(t0,t1));
+  lse_branch_back(w,n,stub,ret);
+  return n;
+}
+int lse_gen(uint32_t* w, uint64_t stub, uint64_t ret, uint32_t i) {
+  const unsigned size=i>>30, rt=i&31, rn=(i>>5)&31, rs=(i>>16)&31;
+  unsigned kind,op=0,acq,rel; int n=0;
+  if ((i&0x3f200c00u)==0x38200000u) {
+    const unsigned o3=(i>>15)&1, opc=(i>>12)&7;
+    if (!o3 && opc<=3) {kind=0;op=opc;}
+    else if (!o3) {kind=4;op=opc;}
+    else if (opc==0) kind=1;
+    else return 0;
+    acq=(i>>23)&1; rel=(i>>22)&1;
+  } else if ((i&0x3fa07c00u)==0x08a07c00u) {
+    kind=2; acq=(i>>22)&1; rel=(i>>15)&1;
+  } else if ((i&0xbfa07c00u)==0x08207c00u) {
+    if(size>1 || (rs&1) || (rt&1) || rs>=30 || rt>=30) return 0;
+    kind=3; acq=(i>>22)&1; rel=(i>>15)&1;
+  } else return 0;
+  if(rn==31) return 0;
+  if(kind==3) return lse_gen_casp(w,stub,ret,size,rs,rt,rn,acq,rel);
+  unsigned t[3],k=0;
+  for(unsigned r=9;r<=17 && k<3;r++) if(r!=rs && r!=rt && r!=rn) t[k++]=r;
+  if(k<3) return 0;
+  const unsigned t0=t[0],t1=t[1],t2=t[2];
+  LSE_W(LSE_STP2(t0,t1)); LSE_W(LSE_STR16(t2));
+  const int loop=n;
+  LSE_W(lse_ldx(size,acq,t0,rn));
+  if(kind==1) {
+    LSE_W(lse_stx(size,rel,t2,rs,rn));
+    LSE_W(0x35000000u | (static_cast<unsigned>(loop-n)&0x7ffffu)<<5 | t2);
+  } else if(kind==4) {
+    static const unsigned cc[4]={0xc,0xb,0x8,0x3};
+    const unsigned sgn=!(op&2), sf=(size==3);
+    unsigned cmpn=t0;
+    if(size<2 && sgn) {LSE_W((size==1?0x13003c00u:0x13001c00u)|(t0<<5)|t1);cmpn=t1;}
+    if(size<2)
+      LSE_W(0x6B20001Fu|(rs<<16)|((sgn?(size==1?5u:4u):(size==1?1u:0u))<<13)|(cmpn<<5));
+    else LSE_W((sf?0xEB00001Fu:0x6B00001Fu)|(rs<<16)|(t0<<5));
+    LSE_W((sf?0x9A800000u:0x1A800000u)|(rs<<16)|(cc[op-4]<<12)|(t0<<5)|t1);
+    LSE_W(lse_stx(size,rel,t2,t1,rn));
+    LSE_W(0x35000000u | (static_cast<unsigned>(loop-n)&0x7ffffu)<<5 | t2);
+  } else if(kind==0) {
+    LSE_W(lse_alu(op,t1,t0,rs));
+    LSE_W(lse_stx(size,rel,t2,t1,rn));
+    LSE_W(0x35000000u | (static_cast<unsigned>(loop-n)&0x7ffffu)<<5 | t2);
+  } else {
+    if(size==3) LSE_W(0xCA000000u|(rs<<16)|(t0<<5)|t1);
+    else if(size==2) LSE_W(0x4A000000u|(rs<<16)|(t0<<5)|t1);
+    else {
+      LSE_W((size==1?0x53003c00u:0x53001c00u)|(rs<<5)|t1);
+      LSE_W(0xCA000000u|(t1<<16)|(t0<<5)|t1);
+    }
+    LSE_W(0xB5000000u|(3u<<5)|t1);
+    LSE_W(lse_stx(size,rel,t2,rt,rn));
+    LSE_W(0x35000000u | (static_cast<unsigned>(loop-n)&0x7ffffu)<<5 | t2);
+    LSE_W(0xD5033F5Fu);
+  }
+  if(kind==2) {if(rs!=31)LSE_W(LSE_MOVX(rs,t0));}
+  else if(rt!=31)LSE_W(LSE_MOVX(rt,t0));
+  LSE_W(LSE_LDR16(t2)); LSE_W(LSE_LDP2(t0,t1));
+  lse_branch_back(w,n,stub,ret);
+  return n;
+}
+
+struct LseStubPage { uint64_t base; uint32_t used; };
+LseStubPage g_lse_stub_pages[256]{};
+unsigned g_lse_stub_page_count=0;
+Lock g_lse_stub_lock;
+
+// Reserve executable stub storage close enough for a direct AArch64 B instruction.
+// The guest VM allocator owns these pages, so exec/fork/reset follow existing VM rules.
+bool patch_lse_site(uint64_t pc,uint32_t insn) {
+  if ((pc&3) || !vm::in_guest(pc) || ((insn>>5)&31)==31) return false;
+  Hold hold(g_lse_stub_lock);
+  uint32_t current;
+  memcpy(&current,reinterpret_cast<void*>(pc),sizeof current);
+  if(current!=insn) return true; // another thread already patched it
+  uint32_t words[32]{};
+  // Slot allocation first; generated code is written into the RW mapping then made RX.
+  // A page is kept RW until all slots have been emitted, then sealed on first patch.
+  uint64_t slot=0;
+  for(unsigned i=0;i<g_lse_stub_page_count;i++) {
+    auto& a=g_lse_stub_pages[i];
+    if(a.used+64<=vm::kPage && (a.base>pc?a.base-pc:pc-a.base)<0x7000000ull) {
+      slot=a.base+a.used; a.used+=64; break;
+    }
+  }
+  if(!slot) {
+    if(g_lse_stub_page_count>=256) return false;
+    const uint64_t center=vm::round_down(pc);
+    for(uint64_t step=0;step<=0x7000000ull && !slot;step+=0x100000ull)
+      for(unsigned side=0;side<(step?2u:1u) && !slot;side++) {
+        uint64_t candidate=side?center-step:center+step;
+        candidate=vm::round_down(candidate);
+        if(!vm::range_in_guest(candidate,vm::kPage)||candidate==vm::round_down(pc)) continue;
+        uint64_t addr=candidate;
+        if(vm::map_anon(&addr,vm::kPage,0,0,PROT_READ|PROT_WRITE)==0 && addr==candidate) {
+          g_lse_stub_pages[g_lse_stub_page_count++]={candidate,64}; slot=candidate;
+        }
+      }
+  }
+  if(!slot) return false;
+  const int n=lse_gen(words,slot,pc+4,insn);
+  if(n<=0 || n>16) return false;
+  // vm::write_code keeps the arena executable while safely updating its code page,
+  // including Android hosts that forbid direct RWX transitions.
+  if(!vm::write_code(slot,words,static_cast<size_t>(n)*4)) return false;
+  const int64_t delta=static_cast<int64_t>(slot)-static_cast<int64_t>(pc);
+  if((delta&3) || delta<=-(1ll<<27) || delta>=(1ll<<27)) return false;
+  const uint32_t branch=0x14000000u|(static_cast<uint32_t>(delta>>2)&0x03ffffffu);
+  return vm::write_code(pc,&branch,sizeof branch);
+}
+#undef LSE_STP2
+#undef LSE_LDP2
+#undef LSE_STR16
+#undef LSE_LDR16
+#undef LSE_MOVX
+#undef LSE_W
+
 }  // namespace
 
 bool emulates_address_pac() { return g_address_pac; }
@@ -405,14 +697,15 @@ void init() {
   g_dit = !(hwcap & HWCAP_DIT);
   g_sb = !(hwcap & HWCAP_SB);
   g_frintts = !(getauxval(AT_HWCAP2) & HWCAP2_FRINT);
+  g_lse = !(hwcap & (1UL << 8));
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_rcpc2 || g_sha3 || g_sha512 || g_dit || g_sb || g_frintts)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_rcpc2 || g_sha3 || g_sha512 || g_dit || g_sb || g_frintts || g_lse)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
          g_rcpc ? " RCpc" : "", g_rcpc2 ? " RCpc2" : "", g_sha3 ? " SHA3" : "", g_sha512 ? " SHA512" : "", g_dit ? " DIT" : "", g_sb ? " SB" : "",
-         g_frintts ? " FRINTTS" : "");
+         g_frintts ? " FRINTTS" : "", g_lse ? " LSE" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -447,11 +740,12 @@ void forget(uint64_t addr, uint64_t len) {
   g_ranges.forget(addr, addr + len);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() { new (&g_ranges_lock) Lock(); new (&g_lse_stub_lock) Lock(); }  // locks may belong to threads absent in the child
 
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
+  g_lse_stub_page_count = 0;
 }
 
 bool emulate(ucontext_t* uc) {
@@ -500,7 +794,16 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
+  if (g_lse) {
+    const uint64_t site = m.pc;
+    if (lse(m, insn)) {
+#ifndef IDROID_ISA_COMPAT_NO_LSE_PATCH
+      patch_lse_site(site, insn);
+#endif
+      return true;
+    }
+  }
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512 && !g_lse) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);

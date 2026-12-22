@@ -19,9 +19,9 @@ from pathlib import Path
 
 # name: (mask, value, what a native Armv8.0 host must do)
 CLASSES = {
-    "LSE ld<op>/swp":      (0x3F208C00, 0x38200000, "needs LSE (v8.1)"),
-    "LSE cas":             (0x3FA07C00, 0x08A07C00, "needs LSE (v8.1)"),
-    "LSE casp":            (0xBFA07C00, 0x08207C00, "needs LSE (v8.1)"),
+    "LSE ld<op>/swp":      (0x3F208C00, 0x38200000, "lazy native LL/SC patching"),
+    "LSE cas":             (0x3FA07C00, 0x08A07C00, "lazy native LL/SC patching"),
+    "LSE casp":            (0xBFA07C00, 0x08207C00, "lazy native LL/SC patching"),
     "ldapr":               (0x3FFFFC00, 0x38BFC000, "v8.3, 1:1 -> ldar"),
     "ldapur/stlur":        (0x3F200C00, 0x19000000, "v8.4"),
     "pac/aut/xpac (dp1)":  (0xFFFFC000, 0xDAC10000, "v8.3, 1:1 -> nop"),
