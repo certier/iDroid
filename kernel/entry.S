@@ -480,6 +480,378 @@ idroid_guest_store_rel:
     ret
     .size idroid_guest_store_rel, .-idroid_guest_store_rel
 
+// Fault-contained ARMv8.1 LSE atomics, implemented with ARMv8.0 exclusive loops.
+// All instructions that can touch guest memory remain between fault_lo and fault_hi,
+// so a guest protection/page fault is returned to isa_compat as -1, not a host crash.
+//
+// int idroid_guest_lse_rmw(void *addr, uint64_t value, unsigned size, unsigned op,
+//                          unsigned acquire, unsigned release, uint64_t *old);
+// size: 0/1/2/3 = 8/16/32/64 bits; op: LDADD/CLR/EOR/SET/SMAX/MIN/UMAX/MIN/SWP.
+    .globl idroid_guest_lse_rmw
+    .type idroid_guest_lse_rmw, %function
+idroid_guest_lse_rmw:
+.Llse_rmw_loop:
+    cmp w2, #0
+    b.eq .Llse_rmw_load8
+    cmp w2, #1
+    b.eq .Llse_rmw_load16
+    cmp w2, #2
+    b.eq .Llse_rmw_load32
+    cbz w4, .Llse_rmw_ldx64
+    ldaxr x7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_ldx64:
+    ldxr x7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_load8:
+    cbz w4, .Llse_rmw_ldx8
+    ldaxrb w7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_ldx8:
+    ldxrb w7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_load16:
+    cbz w4, .Llse_rmw_ldx16
+    ldaxrh w7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_ldx16:
+    ldxrh w7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_load32:
+    cbz w4, .Llse_rmw_ldx32
+    ldaxr w7, [x0]
+    b .Llse_rmw_loaded
+.Llse_rmw_ldx32:
+    ldxr w7, [x0]
+.Llse_rmw_loaded:
+    mov x10, x7                         // preserve the original value for Rt
+    cmp w3, #8
+    b.eq .Llse_rmw_swap
+    cmp w3, #4
+    b.hs .Llse_rmw_minmax
+    // Normalize the input to the operation width.
+    cmp w2, #0
+    b.eq .Llse_rmw_uxt8
+    cmp w2, #1
+    b.eq .Llse_rmw_uxth
+    cmp w2, #2
+    b.eq .Llse_rmw_uxtw
+    mov x12, x1
+    b .Llse_rmw_logic
+.Llse_rmw_uxt8:
+    uxtb x12, w1
+    b .Llse_rmw_logic
+.Llse_rmw_uxth:
+    uxth x12, w1
+    b .Llse_rmw_logic
+.Llse_rmw_uxtw:
+    uxtw x12, w1
+.Llse_rmw_logic:
+    cmp w3, #0
+    b.eq .Llse_rmw_add
+    cmp w3, #1
+    b.eq .Llse_rmw_clr
+    cmp w3, #2
+    b.eq .Llse_rmw_eor
+    orr x8, x7, x12
+    b .Llse_rmw_store
+.Llse_rmw_add:
+    add x8, x7, x12
+    b .Llse_rmw_store
+.Llse_rmw_clr:
+    bic x8, x7, x12
+    b .Llse_rmw_store
+.Llse_rmw_eor:
+    eor x8, x7, x12
+    b .Llse_rmw_store
+.Llse_rmw_swap:
+    cmp w2, #0
+    b.eq .Llse_rmw_swap8
+    cmp w2, #1
+    b.eq .Llse_rmw_swap16
+    cmp w2, #2
+    b.eq .Llse_rmw_swap32
+    mov x8, x1
+    b .Llse_rmw_store
+.Llse_rmw_swap8:
+    uxtb x8, w1
+    b .Llse_rmw_store
+.Llse_rmw_swap16:
+    uxth x8, w1
+    b .Llse_rmw_store
+.Llse_rmw_swap32:
+    uxtw x8, w1
+    b .Llse_rmw_store
+.Llse_rmw_minmax:
+    cmp w3, #6
+    b.hs .Llse_rmw_unsigned
+    // LDSMAX/LDSMIN compare signed values at the operand width.
+    cmp w2, #0
+    b.eq .Llse_rmw_s8
+    cmp w2, #1
+    b.eq .Llse_rmw_s16
+    cmp w2, #2
+    b.eq .Llse_rmw_s32
+    mov x11, x7
+    mov x13, x1
+    b .Llse_rmw_signed_cmp
+.Llse_rmw_s8:
+    sxtb x11, w7
+    sxtb x13, w1
+    b .Llse_rmw_signed_cmp
+.Llse_rmw_s16:
+    sxth x11, w7
+    sxth x13, w1
+    b .Llse_rmw_signed_cmp
+.Llse_rmw_s32:
+    sxtw x11, w7
+    sxtw x13, w1
+.Llse_rmw_signed_cmp:
+    cmp x11, x13
+    cmp w3, #4
+    csel x8, x7, x13, eq               // LDSMAX: old if old > operand
+    b.eq .Llse_rmw_signed_max
+    csel x8, x7, x13, lt               // LDSMIN
+    b .Llse_rmw_store
+.Llse_rmw_signed_max:
+    csel x8, x7, x13, gt
+    b .Llse_rmw_store
+.Llse_rmw_unsigned:
+    // LDUMAX/LDUMIN compare zero-extended values at the operand width.
+    cmp w2, #0
+    b.eq .Llse_rmw_u8
+    cmp w2, #1
+    b.eq .Llse_rmw_u16
+    cmp w2, #2
+    b.eq .Llse_rmw_u32
+    mov x11, x7
+    mov x13, x1
+    b .Llse_rmw_unsigned_cmp
+.Llse_rmw_u8:
+    uxtb x11, w7
+    uxtb x13, w1
+    b .Llse_rmw_unsigned_cmp
+.Llse_rmw_u16:
+    uxth x11, w7
+    uxth x13, w1
+    b .Llse_rmw_unsigned_cmp
+.Llse_rmw_u32:
+    uxtw x11, w7
+    uxtw x13, w1
+.Llse_rmw_unsigned_cmp:
+    cmp x11, x13
+    cmp w3, #6
+    csel x8, x7, x13, hi
+    b.eq .Llse_rmw_store
+    csel x8, x7, x13, lo
+.Llse_rmw_store:
+    cmp w2, #0
+    b.eq .Llse_rmw_store8
+    cmp w2, #1
+    b.eq .Llse_rmw_store16
+    cmp w2, #2
+    b.eq .Llse_rmw_store32
+    cbz w5, .Llse_rmw_stx64
+    stlxr w9, x8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_stx64:
+    stxr w9, x8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_store8:
+    cbz w5, .Llse_rmw_stx8
+    stlxrb w9, w8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_stx8:
+    stxrb w9, w8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_store16:
+    cbz w5, .Llse_rmw_stx16
+    stlxrh w9, w8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_stx16:
+    stxrh w9, w8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_store32:
+    cbz w5, .Llse_rmw_stx32
+    stlxr w9, w8, [x0]
+    b .Llse_rmw_stored
+.Llse_rmw_stx32:
+    stxr w9, w8, [x0]
+.Llse_rmw_stored:
+    cbnz w9, .Llse_rmw_loop
+    str x10, [x6]
+    mov w0, #0
+    ret
+    .size idroid_guest_lse_rmw, .-idroid_guest_lse_rmw
+
+// int idroid_guest_lse_cas(void *addr, uint64_t expected, uint64_t desired,
+//                          unsigned size, unsigned acquire, unsigned release, uint64_t *old)
+    .globl idroid_guest_lse_cas
+    .type idroid_guest_lse_cas, %function
+idroid_guest_lse_cas:
+.Llse_cas_loop:
+    cmp w3, #0
+    b.eq .Llse_cas_load8
+    cmp w3, #1
+    b.eq .Llse_cas_load16
+    cmp w3, #2
+    b.eq .Llse_cas_load32
+    cbz w4, .Llse_cas_ldx64
+    ldaxr x7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_ldx64:
+    ldxr x7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_load8:
+    cbz w4, .Llse_cas_ldx8
+    ldaxrb w7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_ldx8:
+    ldxrb w7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_load16:
+    cbz w4, .Llse_cas_ldx16
+    ldaxrh w7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_ldx16:
+    ldxrh w7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_load32:
+    cbz w4, .Llse_cas_ldx32
+    ldaxr w7, [x0]
+    b .Llse_cas_loaded
+.Llse_cas_ldx32:
+    ldxr w7, [x0]
+.Llse_cas_loaded:
+    mov x10, x7
+    cmp w3, #0
+    b.eq .Llse_cas_expect8
+    cmp w3, #1
+    b.eq .Llse_cas_expect16
+    cmp w3, #2
+    b.eq .Llse_cas_expect32
+    mov x11, x1
+    b .Llse_cas_compare
+.Llse_cas_expect8:
+    uxtb x11, w1
+    b .Llse_cas_compare
+.Llse_cas_expect16:
+    uxth x11, w1
+    b .Llse_cas_compare
+.Llse_cas_expect32:
+    uxtw x11, w1
+.Llse_cas_compare:
+    cmp x7, x11
+    b.ne .Llse_cas_mismatch
+    cmp w3, #0
+    b.eq .Llse_cas_store8
+    cmp w3, #1
+    b.eq .Llse_cas_store16
+    cmp w3, #2
+    b.eq .Llse_cas_store32
+    cbz w5, .Llse_cas_stx64
+    stlxr w9, x2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_stx64:
+    stxr w9, x2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_store8:
+    cbz w5, .Llse_cas_stx8
+    stlxrb w9, w2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_stx8:
+    stxrb w9, w2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_store16:
+    cbz w5, .Llse_cas_stx16
+    stlxrh w9, w2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_stx16:
+    stxrh w9, w2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_store32:
+    cbz w5, .Llse_cas_stx32
+    stlxr w9, w2, [x0]
+    b .Llse_cas_stored
+.Llse_cas_stx32:
+    stxr w9, w2, [x0]
+.Llse_cas_stored:
+    cbnz w9, .Llse_cas_loop
+    b .Llse_cas_done
+.Llse_cas_mismatch:
+    clrex
+.Llse_cas_done:
+    str x10, [x6]
+    mov w0, #0
+    ret
+    .size idroid_guest_lse_cas, .-idroid_guest_lse_cas
+
+// CASP pair state: expected[2], desired[2], old[2], all uint64_t.
+// For the 32-bit pair form, the two W registers are one aligned 64-bit value.
+    .globl idroid_guest_lse_casp
+    .type idroid_guest_lse_casp, %function
+idroid_guest_lse_casp:
+    ldp x9, x10, [x1]
+    ldp x11, x12, [x1, #16]
+    cbnz w2, .Llse_casp_loop128
+    uxtw x9, w9
+    uxtw x10, w10
+    orr x9, x9, x10, lsl #32
+    uxtw x11, w11
+    uxtw x12, w12
+    orr x11, x11, x12, lsl #32
+.Llse_casp_loop64:
+    cbz w3, .Llse_casp_ldx64
+    ldaxr x5, [x0]
+    b .Llse_casp_loaded64
+.Llse_casp_ldx64:
+    ldxr x5, [x0]
+.Llse_casp_loaded64:
+    cmp x5, x9
+    b.ne .Llse_casp_mismatch64
+    cbz w4, .Llse_casp_stx64
+    stlxr w7, x11, [x0]
+    b .Llse_casp_stored64
+.Llse_casp_stx64:
+    stxr w7, x11, [x0]
+.Llse_casp_stored64:
+    cbnz w7, .Llse_casp_loop64
+    b .Llse_casp_done64
+.Llse_casp_mismatch64:
+    clrex
+.Llse_casp_done64:
+    str w5, [x1, #32]
+    lsr x6, x5, #32
+    str w6, [x1, #40]
+    mov w0, #0
+    ret
+.Llse_casp_loop128:
+    cbz w3, .Llse_casp_ldxp
+    ldaxp x5, x6, [x0]
+    b .Llse_casp_loaded128
+.Llse_casp_ldxp:
+    ldxp x5, x6, [x0]
+.Llse_casp_loaded128:
+    eor x7, x5, x9
+    eor x8, x6, x10
+    orr x7, x7, x8
+    cbnz x7, .Llse_casp_mismatch128
+    cbz w4, .Llse_casp_stxp
+    stlxp w7, x11, x12, [x0]
+    b .Llse_casp_stored128
+.Llse_casp_stxp:
+    stxp w7, x11, x12, [x0]
+.Llse_casp_stored128:
+    cbnz w7, .Llse_casp_loop128
+    b .Llse_casp_done128
+.Llse_casp_mismatch128:
+    clrex
+.Llse_casp_done128:
+    stp x5, x6, [x1, #32]
+    mov w0, #0
+    ret
+    .size idroid_guest_lse_casp, .-idroid_guest_lse_casp
+
 idroid_guest_word_fault_hi:
 idroid_guest_word_recover:
     clrex
