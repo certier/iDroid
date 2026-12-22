@@ -1829,6 +1829,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
       pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+    isa_compat::note_lse_memory_fault(sig, si->si_code, reinterpret_cast<uint64_t>(si->si_addr));
     uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_word_recover);
     return;
   }
@@ -1878,12 +1879,27 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
-    case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
+    case SIGILL: {
+      if (si->si_code == ILL_ILLOPC) {
+        if (isa_compat::emulate(uc)) return;
+        int fault_signal = 0, fault_code = 0;
+        uint64_t fault_address = 0;
+        if (isa_compat::take_lse_memory_fault(&fault_signal, &fault_code, &fault_address)) {
+          siginfo_t guest_fault{};
+          guest_fault.si_signo = fault_signal;
+          guest_fault.si_code = fault_code;
+          guest_fault.si_addr = reinterpret_cast<void*>(fault_address);
+          if (deliver_guest_fault(fault_signal, &guest_fault, uc)) return;
+          crash_report(fault_signal, &guest_fault, uc, "fault during emulated atomic");
+          sig = fault_signal;
+          break;
+        }
+      }
       if (emulate_sysreg(uc)) return;
       if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
+    }
     case SIGTRAP:
       if (probe_hit(uc)) return;
       if (deliver_guest_fault(sig, si, uc)) return;
