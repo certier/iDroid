@@ -50,6 +50,11 @@ std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
 std::array<uint64_t, 2> g_generic_key;
+thread_local bool g_lse_access_active = false;
+thread_local bool g_lse_memory_fault = false;
+thread_local int g_lse_fault_signal = 0;
+thread_local int g_lse_fault_code = 0;
+thread_local uint64_t g_lse_fault_address = 0;
 
 fpsimd_context* fp_context(mcontext_t& m) {
   auto* p = m.__reserved;
@@ -161,6 +166,7 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
 // LL/SC helpers in entry.S, whose instructions are all Armv8.0-A. The helpers preserve
 // acquire/release semantics, return the pre-operation value, and report guest memory faults.
 bool lse_atomic(mcontext_t& m, uint32_t insn) {
+  g_lse_memory_fault = false;
   const uint64_t addr = ((insn >> 5) & 31u) == 31u ? m.sp : m.regs[(insn >> 5) & 31u];
   const unsigned size = insn >> 30;
   const unsigned rs = (insn >> 16) & 31u;
@@ -176,8 +182,10 @@ bool lse_atomic(mcontext_t& m, uint32_t insn) {
     pair.desired1 = rt + 1 >= 31 ? 0 : m.regs[rt + 1];
     const unsigned acquire = (insn >> 22) & 1u;
     const unsigned release = (insn >> 15) & 1u;
-    if (idroid_guest_lse_casp(reinterpret_cast<void*>(addr), &pair, size, acquire, release) < 0)
-      return false;
+    g_lse_access_active = true;
+    const int result = idroid_guest_lse_casp(reinterpret_cast<void*>(addr), &pair, size, acquire, release);
+    g_lse_access_active = false;
+    if (result < 0) return false;
     if (rs != 31) m.regs[rs] = size == 0 ? static_cast<uint32_t>(pair.old0) : pair.old0;
     if (rs + 1 < 31) m.regs[rs + 1] = size == 0 ? static_cast<uint32_t>(pair.old1) : pair.old1;
     m.pc += 4;
@@ -191,9 +199,11 @@ bool lse_atomic(mcontext_t& m, uint32_t insn) {
     uint64_t old = 0;
     const unsigned acquire = (insn >> 22) & 1u;
     const unsigned release = (insn >> 15) & 1u;
-    if (idroid_guest_lse_cas(reinterpret_cast<void*>(addr), expected, desired, size,
-                             acquire, release, &old) < 0)
-      return false;
+    g_lse_access_active = true;
+    const int result = idroid_guest_lse_cas(reinterpret_cast<void*>(addr), expected, desired, size,
+                                            acquire, release, &old);
+    g_lse_access_active = false;
+    if (result < 0) return false;
     if (rs != 31) m.regs[rs] = size < 2 ? (size == 0 ? static_cast<uint8_t>(old) : static_cast<uint16_t>(old))
                                              : size == 2 ? static_cast<uint32_t>(old) : old;
     m.pc += 4;
@@ -218,9 +228,11 @@ bool lse_atomic(mcontext_t& m, uint32_t insn) {
   uint64_t old = 0;
   const unsigned acquire = (insn >> 23) & 1u;
   const unsigned release = (insn >> 22) & 1u;
-  if (idroid_guest_lse_rmw(reinterpret_cast<void*>(addr), value, size, op,
-                           acquire, release, &old) < 0)
-    return false;
+  g_lse_access_active = true;
+  const int result = idroid_guest_lse_rmw(reinterpret_cast<void*>(addr), value, size, op,
+                                          acquire, release, &old);
+  g_lse_access_active = false;
+  if (result < 0) return false;
   if (rt != 31) m.regs[rt] = size == 0 ? static_cast<uint8_t>(old)
                                   : size == 1 ? static_cast<uint16_t>(old)
                                   : size == 2 ? static_cast<uint32_t>(old) : old;
@@ -480,6 +492,23 @@ const uint64_t* generic_key() { return g_generic_key.data(); }
 void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
 void set_soft_pacga(bool on) { g_soft_pacga = on; }
 bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
+
+void note_lse_memory_fault(int signal, int code, uint64_t address) {
+  if (!g_lse_access_active) return;
+  g_lse_memory_fault = true;
+  g_lse_fault_signal = signal;
+  g_lse_fault_code = code;
+  g_lse_fault_address = address;
+}
+
+bool take_lse_memory_fault(int* signal, int* code, uint64_t* address) {
+  if (!g_lse_memory_fault) return false;
+  if (signal) *signal = g_lse_fault_signal;
+  if (code) *code = g_lse_fault_code;
+  if (address) *address = g_lse_fault_address;
+  g_lse_memory_fault = false;
+  return true;
+}
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
