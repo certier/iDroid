@@ -38,7 +38,7 @@ class IsaCensusTest(unittest.TestCase):
         source = CENSUS.read_text()
         for family in ('"LSE ld<op>/swp"', '"LSE cas"', '"LSE casp"'):
             self.assertIn(family, source)
-        self.assertIn("software-emulated", source)
+        self.assertIn("lazy native LL/SC patching", source)
 
     @unittest.skipIf(numpy is None, "numpy is not installed")
     def test_scans_a_cache(self):
