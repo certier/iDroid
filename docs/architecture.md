@@ -29,8 +29,12 @@ app and links are structured, and where everything lives in the repository.
   Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
   Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
-  unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
-  experimental). A shared-cache `pacga` that traps is rewritten to a branch into a stub
+  unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`).
+  Armv8.1 LSE atomics (LDADD/CLR/EOR/SET, min/max, SWP, CAS and CASP) are decoded in the
+  guest SIGILL path and executed with fault-contained Armv8.0 exclusive loops in `entry.S`,
+  including acquire/release variants and guest memory-fault delivery. The ikernel build is
+  pinned to `-march=armv8-a -mno-outline-atomics` so its own code does not require LSE.
+  A shared-cache `pacga` that traps is rewritten to a branch into a stub
   that computes the same keyed code without a signal ([pacga.md](pacga.md)).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
