@@ -26,10 +26,12 @@ PREBUILT_TESTS="
   keventdeletetest
   keventservicetest
   locktest
+  lsetest
   pathtest
   proclifecycle
   procsignaltest
   rcpc2test
+  lsetest
   scalertest
   scalertransfertest
   semtest
@@ -277,6 +279,7 @@ if [ -x "$CXX" ]; then
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test rcpc2test      -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
+  link_test lsetest        -march=armv8-a -mno-outline-atomics -Wl,--wrap=getauxval tests/host/lsetest.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
