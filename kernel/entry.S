@@ -607,14 +607,14 @@ idroid_guest_lse_rmw:
     sxtw x11, w7
     sxtw x13, w1
 .Llse_rmw_signed_cmp:
-    cmp x11, x13
     cmp w3, #4
-    csel x8, x7, x13, eq               // LDSMAX: old if old > operand
     b.eq .Llse_rmw_signed_max
+    cmp x11, x13
     csel x8, x7, x13, lt               // LDSMIN
     b .Llse_rmw_store
 .Llse_rmw_signed_max:
-    csel x8, x7, x13, gt
+    cmp x11, x13
+    csel x8, x7, x13, gt               // LDSMAX
     b .Llse_rmw_store
 .Llse_rmw_unsigned:
     // LDUMAX/LDUMIN compare zero-extended values at the operand width.
@@ -639,11 +639,14 @@ idroid_guest_lse_rmw:
     uxtw x11, w7
     uxtw x13, w1
 .Llse_rmw_unsigned_cmp:
-    cmp x11, x13
     cmp w3, #6
-    csel x8, x7, x13, hi
-    b.eq .Llse_rmw_store
+    b.eq .Llse_rmw_unsigned_max
+    cmp x11, x13
     csel x8, x7, x13, lo
+    b .Llse_rmw_store
+.Llse_rmw_unsigned_max:
+    cmp x11, x13
+    csel x8, x7, x13, hi
 .Llse_rmw_store:
     cmp w2, #0
     b.eq .Llse_rmw_store8
