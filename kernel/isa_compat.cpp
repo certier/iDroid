@@ -3,6 +3,7 @@
 #include "isa_compat.h"
 
 #include <asm/sigcontext.h>
+#include <asm/hwcap.h>
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/uio.h>
@@ -26,10 +27,25 @@
 #include "signals.h"
 #include "vm.h"
 
+#ifndef HWCAP_ATOMICS
+#define HWCAP_ATOMICS (1UL << 8)
+#endif
+
+extern "C" int idroid_guest_lse_rmw(void*, uint64_t, unsigned, unsigned, unsigned, unsigned, uint64_t*);
+extern "C" int idroid_guest_lse_cas(void*, uint64_t, uint64_t, unsigned, unsigned, unsigned, uint64_t*);
+struct LsePair {
+  uint64_t expected0, expected1;
+  uint64_t desired0, desired1;
+  uint64_t old0, old1;
+};
+static_assert(sizeof(LsePair) == 48);
+extern "C" int idroid_guest_lse_casp(void*, LsePair*, unsigned, unsigned, unsigned);
+
 namespace idroid::isa_compat {
 namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_rcpc2, g_sha3, g_sha512, g_dit, g_sb, g_frintts;
+bool g_lse;  // FEAT_LSE is emulated with fault-contained ARMv8.0 exclusive loops.
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
@@ -136,6 +152,78 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
 // PACGA Xd, Xn, Xm|SP.
 bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
   if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  m.pc += 4;
+  return true;
+}
+
+  
+// FEAT_LSE (Armv8.1) decoder. Every memory operation is executed by the fault-contained
+// LL/SC helpers in entry.S, whose instructions are all Armv8.0-A. The helpers preserve
+// acquire/release semantics, return the pre-operation value, and report guest memory faults.
+bool lse_atomic(mcontext_t& m, uint32_t insn) {
+  const uint64_t addr = ((insn >> 5) & 31u) == 31u ? m.sp : m.regs[(insn >> 5) & 31u];
+  const unsigned size = insn >> 30;
+  const unsigned rs = (insn >> 16) & 31u;
+  const unsigned rt = insn & 31u;
+
+  // CASP{A}{L}: two adjacent W or X register pairs.
+  if ((insn & 0xbfa07c00u) == 0x08207c00u) {
+    if (size > 1 || (rs & 1u) || (rt & 1u)) return false;
+    LsePair pair{};
+    pair.expected0 = rs == 31 ? 0 : m.regs[rs];
+    pair.expected1 = rs + 1 >= 31 ? 0 : m.regs[rs + 1];
+    pair.desired0 = rt == 31 ? 0 : m.regs[rt];
+    pair.desired1 = rt + 1 >= 31 ? 0 : m.regs[rt + 1];
+    const unsigned acquire = (insn >> 22) & 1u;
+    const unsigned release = (insn >> 15) & 1u;
+    if (idroid_guest_lse_casp(reinterpret_cast<void*>(addr), &pair, size, acquire, release) < 0)
+      return false;
+    if (rs != 31) m.regs[rs] = size == 0 ? static_cast<uint32_t>(pair.old0) : pair.old0;
+    if (rs + 1 < 31) m.regs[rs + 1] = size == 0 ? static_cast<uint32_t>(pair.old1) : pair.old1;
+    m.pc += 4;
+    return true;
+  }
+
+  // CAS{A}{L}: Rs is both the expected input and the old-value output.
+  if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
+    const uint64_t expected = rs == 31 ? 0 : m.regs[rs];
+    const uint64_t desired = rt == 31 ? 0 : m.regs[rt];
+    uint64_t old = 0;
+    const unsigned acquire = (insn >> 22) & 1u;
+    const unsigned release = (insn >> 15) & 1u;
+    if (idroid_guest_lse_cas(reinterpret_cast<void*>(addr), expected, desired, size,
+                             acquire, release, &old) < 0)
+      return false;
+    if (rs != 31) m.regs[rs] = size < 2 ? (size == 0 ? static_cast<uint8_t>(old) : static_cast<uint16_t>(old))
+                                             : size == 2 ? static_cast<uint32_t>(old) : old;
+    m.pc += 4;
+    return true;
+  }
+
+  // LD{ADD,CLR,EOR,SET,SMAX,SMIN,UMAX,UMIN}{B,H,W,X}, their ST aliases,
+  // and SWP{B,H,W,X}, each with plain / acquire / release / acquire-release ordering.
+  if ((insn & 0x3f200c00u) != 0x38200000u) return false;
+  const unsigned o3 = (insn >> 15) & 1u;
+  const unsigned opc = (insn >> 12) & 7u;
+  unsigned op;
+  if (!o3) {
+    op = opc;  // LDOP family, including signed/unsigned min/max.
+  } else if (opc == 0) {
+    op = 8;    // SWP.
+  } else {
+    return false;  // LDAPR is handled by the existing RCpc emulator below.
+  }
+
+  const uint64_t value = rs == 31 ? 0 : m.regs[rs];
+  uint64_t old = 0;
+  const unsigned acquire = (insn >> 23) & 1u;
+  const unsigned release = (insn >> 22) & 1u;
+  if (idroid_guest_lse_rmw(reinterpret_cast<void*>(addr), value, size, op,
+                           acquire, release, &old) < 0)
+    return false;
+  if (rt != 31) m.regs[rt] = size == 0 ? static_cast<uint8_t>(old)
+                                  : size == 1 ? static_cast<uint16_t>(old)
+                                  : size == 2 ? static_cast<uint32_t>(old) : old;
   m.pc += 4;
   return true;
 }
@@ -395,6 +483,7 @@ bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
 
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
+  g_lse = !(hwcap & HWCAP_ATOMICS);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
@@ -408,8 +497,8 @@ void init() {
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_rcpc2 || g_sha3 || g_sha512 || g_dit || g_sb || g_frintts)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_lse || g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_rcpc2 || g_sha3 || g_sha512 || g_dit || g_sb || g_frintts)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s%s", g_lse ? " LSE atomics" : "", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
          g_rcpc ? " RCpc" : "", g_rcpc2 ? " RCpc2" : "", g_sha3 ? " SHA3" : "", g_sha512 ? " SHA512" : "", g_dit ? " DIT" : "", g_sb ? " SB" : "",
          g_frintts ? " FRINTTS" : "");
@@ -458,6 +547,9 @@ bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  // LSE is decoded before the other feature groups. It is not a plain-form rewrite: the
+  // complete atomic operation runs through the fault-contained ARMv8.0 LL/SC helpers.
+  if (g_lse && lse_atomic(m, insn)) return true;
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
@@ -500,7 +592,7 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
+  if (!g_lse && !g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
