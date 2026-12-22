@@ -7,8 +7,12 @@ project(idroid LANGUAGES CXX ASM)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# ikernel itself must never contain LSE instructions: it runs on ARMv8.0-A hosts.
+# Disable compiler-generated LSE and outline-atomic dispatch; guest LSE is handled explicitly
+# by the fault-contained exclusive loops in kernel/entry.S.
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
-                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+                    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+                    -march=armv8-a -mno-outline-atomics)
 
 # Guest callbacks execute host text with the guest's TLS and reserved x18.
 # Atomic operations must not call host runtime dispatch helpers either.
