@@ -506,6 +506,7 @@ bool lse(mcontext_t& m, uint32_t insn) {
 }
 
 
+// Fast-path stub generation is adapted from SildurFX/LSE-Emu (GPL-3.0), Copyright (C) 2026 SildurFX.
 // Fast path: translate a trapped LSE site into an ARMv8.0 LL/SC stub. After the
 // first trap, the original instruction branches directly to native ARMv8.0 code.
 #define LSE_STP2(a,b) (0xA9BE0000u | ((b) << 10) | (31u << 5) | (a))
