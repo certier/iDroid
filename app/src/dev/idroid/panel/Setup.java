@@ -43,10 +43,10 @@ final class Setup {
         return storageNeededWhole(c) - FirmwareDownload.total(c);
     }
 
-    /** The processor's features ikernel needs (README): LSE atomics. */
-    private static final String[] CPU_REQUIRED = {"atomics"};
-    /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
+    /** The CPU ISA floor is AArch64 / Armv8.0-A; all newer features below are emulated. */
+    private static final String[] CPU_REQUIRED = {};
+    /** Features ikernel emulates when the host CPU does not advertise them. */
+    private static final String[] CPU_EMULATED = {"atomics", "lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 
