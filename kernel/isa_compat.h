@@ -18,6 +18,11 @@ void set_pacga_stubs(bool on);
 void set_soft_pacga(bool on);
 bool pacga_stubs();
 bool emulate(ucontext_t* uc);
+// A fault raised by a guest LSE memory access while its fault-contained LL/SC helper ran.
+// signals.cpp records the nested host fault and the original SIGILL path delivers it as a
+// guest SIGSEGV/SIGBUS instead of misreporting an illegal instruction.
+void note_lse_memory_fault(int signal, int code, uint64_t address);
+bool take_lse_memory_fault(int* signal, int* code, uint64_t* address);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions
