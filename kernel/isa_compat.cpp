@@ -794,7 +794,15 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
-  if (g_lse) { const uint64_t site = m.pc; if (lse(m, insn)) { patch_lse_site(site, insn); return true; } }
+  if (g_lse) {
+    const uint64_t site = m.pc;
+    if (lse(m, insn)) {
+#ifndef IDROID_ISA_COMPAT_NO_LSE_PATCH
+      patch_lse_site(site, insn);
+#endif
+      return true;
+    }
+  }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512 && !g_lse) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
