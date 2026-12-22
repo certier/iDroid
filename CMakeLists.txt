@@ -13,6 +13,9 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
 # Guest callbacks execute host text with the guest's TLS and reserved x18.
 # Atomic operations must not call host runtime dispatch helpers either.
 set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+# The LSE fallback must compile to ARMv8.0 exclusive loops, never outline helpers
+# that could themselves execute LSE instructions on a CPU without FEAT_LSE.
+set_source_files_properties(kernel/isa_compat.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8-a;-mno-outline-atomics")
 
 add_executable(ikernel
   kernel/main.cpp

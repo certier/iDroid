@@ -33,6 +33,13 @@ class IsaCensusTest(unittest.TestCase):
         self.assertIn("no dyld_shared_cache_arm64e", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_census_includes_all_lse_instruction_families(self):
+        # Keep the firmware audit aligned with the runtime SIGILL emulator.
+        source = CENSUS.read_text()
+        for family in ('"LSE ld<op>/swp"', '"LSE cas"', '"LSE casp"'):
+            self.assertIn(family, source)
+        self.assertIn("software-emulated", source)
+
     @unittest.skipIf(numpy is None, "numpy is not installed")
     def test_scans_a_cache(self):
         # A cache with one executable mapping of two words: the scan still runs.

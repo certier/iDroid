@@ -115,7 +115,7 @@ The in-app setup guide checks your device automatically. See
 
 | Requirement | Details |
 | --- | --- |
-| **Processor** | arm64 with LSE atomics |
+| **Processor** | arm64; ARMv8.1 LSE atomics are translated once into native ARMv8.0 exclusive-load/store code on ARMv8.0-A CPUs. |
 | **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
 | **Free storage** | 50 GB free for iOS (less when using a local IPSW file), 24 to 65 GB for [the other systems](#supported-systems) |
